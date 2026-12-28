@@ -1,0 +1,6 @@
+;; -*- mode: scheme; -*-
+
+(channel
+ (version 0)
+ (name compartments)
+ (url "https://git.gofranz.com/franz/guix-compartments.git"))

@@ -1,0 +1,43 @@
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -22,6 +22,10 @@
+ 
+ #include "ui/egl-helpers.h"
+ 
++#include "qemu/drm.h"
++
++/* Video is behind this guard in virglrenderer.h. */
++#define VIRGL_RENDERER_UNSTABLE_APIS
+ #include <virglrenderer.h>
+ 
+ struct virtio_gpu_virgl_resource {
+@@ -1071,6 +1075,12 @@
+                                    qctx);
+ }
+ 
++/* virglrenderer closes the descriptor, so hand out a new one each time. */
++static int virgl_get_drm_fd(void *opaque)
++{
++    return qemu_drm_rendernode_open(NULL);
++}
++
+ static struct virgl_renderer_callbacks virtio_gpu_3d_cbs = {
+ #if VIRGL_VERSION_MAJOR >= 1
+     .version             = 3,
+@@ -1081,6 +1091,7 @@
+     .create_gl_context   = virgl_create_context,
+     .destroy_gl_context  = virgl_destroy_context,
+     .make_current        = virgl_make_context_current,
++    .get_drm_fd          = virgl_get_drm_fd,
+ #if VIRGL_VERSION_MAJOR >= 1
+     .write_context_fence = virgl_write_context_fence,
+ #endif
+@@ -1142,7 +1153,7 @@
+ int virtio_gpu_virgl_init(VirtIOGPU *g)
+ {
+     int ret;
+-    uint32_t flags = 0;
++    uint32_t flags = VIRGL_RENDERER_USE_VIDEO;
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+ 
+ #if VIRGL_RENDERER_CALLBACKS_VERSION >= 4

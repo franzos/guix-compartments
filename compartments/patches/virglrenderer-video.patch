@@ -1,0 +1,953 @@
+Hardware video for guests: VA-API over virgl, with Mesa 26 guests and either
+Intel's media driver or Mesa's VA drivers on the host.
+
+- Number pipe_video_profile like Mesa 26, whose virgl driver sends it raw.
+- Accept VA drivers other than Mesa's; fall back to the low-power encoder.
+- Pass DRM format modifiers through both EGL imports (a uint64_t, not an int).
+- H.264 encode for Intel: complete sequence parameters, SPS and PPS written
+  here as packed headers, reference lists, deblocking control in the PPS.
+- Take the rate control mode from the guest's first picture, fix the target
+  percentage, and run a per-frame QP control on drivers with constant QP only.
+- Finish the copy into the encoder's input before encoding.
+- Offer guests only what works: VP9 decode, and H.264 encode on Intel.
+- Clamp sampler views whose first layer is past their last.
+- Drop R8G8_R8B8, a packed 4:2:2 format mapped to a GL format twice too wide.
+
+--- a/src/gallium/include/pipe/p_video_enums.h
++++ b/src/gallium/include/pipe/p_video_enums.h
+@@ -51,8 +51,7 @@
+    PIPE_VIDEO_PROFILE_MPEG1,
+    PIPE_VIDEO_PROFILE_MPEG2_SIMPLE,
+    PIPE_VIDEO_PROFILE_MPEG2_MAIN,
+-   PIPE_VIDEO_PROFILE_MPEG4_SIMPLE,
+-   PIPE_VIDEO_PROFILE_MPEG4_ADVANCED_SIMPLE,
++   /* Same numbering as Mesa 26, whose virgl driver sends these raw. */
+    PIPE_VIDEO_PROFILE_VC1_SIMPLE,
+    PIPE_VIDEO_PROFILE_VC1_MAIN,
+    PIPE_VIDEO_PROFILE_VC1_ADVANCED,
+@@ -68,11 +67,17 @@
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_10,
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL,
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_12,
++   PIPE_VIDEO_PROFILE_HEVC_MAIN10_444,
++   PIPE_VIDEO_PROFILE_HEVC_MAIN_422,
++   PIPE_VIDEO_PROFILE_HEVC_MAIN10_422,
+    PIPE_VIDEO_PROFILE_HEVC_MAIN_444,
+    PIPE_VIDEO_PROFILE_JPEG_BASELINE,
+    PIPE_VIDEO_PROFILE_VP9_PROFILE0,
+    PIPE_VIDEO_PROFILE_VP9_PROFILE2,
+    PIPE_VIDEO_PROFILE_AV1_MAIN,
++   PIPE_VIDEO_PROFILE_AV1_PROFILE2,
++   PIPE_VIDEO_PROFILE_MPEG4_SIMPLE,
++   PIPE_VIDEO_PROFILE_MPEG4_ADVANCED_SIMPLE,
+    PIPE_VIDEO_PROFILE_MAX
+ };
+ 
+--- a/src/vrend/virgl_video.c
++++ b/src/vrend/virgl_video.c
+@@ -111,8 +111,20 @@
+    VAConfigID  va_cfg;
+    struct virgl_video_buffer *buffer;
+    struct virgl_video_buffer *ref_pic_list[32]; /* Enc: reference pictures */
++   int32_t ref_poc[32];                          /* Enc: their picture order counts */
+    VABufferID  va_coded_buf;                    /* Enc: VACodedBuffer */
+    void *opaque;                                /* User opaque data */
++   VAProfile va_profile;
++   VAEntrypoint va_entrypoint;
++   uint32_t va_rt_formats;
++   uint32_t rc_modes;                           /* Enc: VA_RC_* the driver offers */
++   uint32_t va_rc;                              /* Enc: VA_RC_* of the current config */
++   uint32_t rc_bitrate;                         /* Enc: last bitrate sent to the driver */
++   /* Enc: per-frame QP control for drivers that only offer constant QP */
++   bool rc_sw;
++   bool rc_last_idr;
++   int rc_qp, rc_min_qp, rc_max_qp;
++   int64_t rc_bucket, rc_frame_bits, rc_fps;
+ };
+ 
+ struct virgl_video_supported_entry {
+@@ -122,6 +134,9 @@
+ 
+ static VADisplay va_dpy;
+ 
++/* Intel's driver leaves SPS/PPS to the caller and needs complete parameters. */
++static bool va_intel;
++
+ static struct virgl_video_callbacks *callbacks = NULL;
+ 
+ static enum pipe_video_profile pipe_profile_from_va(VAProfile profile)
+@@ -142,7 +157,7 @@
+    case VAProfileVC1Advanced:
+       return PIPE_VIDEO_PROFILE_VC1_ADVANCED;
+    case VAProfileH264ConstrainedBaseline:
+-      return PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE;
++      return PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE;
+    case VAProfileH264Main:
+       return PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+    case VAProfileH264High:
+@@ -235,6 +250,7 @@
+    case PIPE_VIDEO_PROFILE_VC1_ADVANCED:
+       return VAProfileVC1Advanced;
+    case PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE:
++   case PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE:
+       return VAProfileH264ConstrainedBaseline;
+    case PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN:
+       return VAProfileH264Main;
+@@ -256,7 +272,6 @@
+    case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH10:
+    case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH422:
+    case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH444:
+-   case PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE:
+    case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
+    case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
+    case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
+@@ -459,6 +474,8 @@
+         callbacks->encode_upload_picture(codec, buffer->dmabuf);
+ }
+ 
++static void encode_rate_update(struct virgl_video_codec *codec, int64_t bits);
++
+ static void encode_completed(struct virgl_video_codec *codec,
+                              struct virgl_video_buffer *buffer)
+ {
+@@ -467,6 +484,7 @@
+     void **coded_bufs = NULL;
+     unsigned *coded_sizes = NULL;
+     unsigned i, num_coded_bufs = 0;
++    int64_t bits = 0;
+ 
+     if (!callbacks || !callbacks->encode_completed)
+         return;
+@@ -490,7 +508,9 @@
+     for (buf = buf_list, i = 0; buf; buf = (VACodedBufferSegment *)buf->next) {
+         coded_bufs[i]  = buf->buf;
+         coded_sizes[i++] = buf->size;
++        bits += (int64_t)buf->size * 8;
+     }
++    encode_rate_update(codec, bits);
+ 
+     callbacks->encode_completed(codec, buffer->dmabuf, NULL, num_coded_bufs,
+                                 (const void * const*)coded_bufs, coded_sizes);
+@@ -572,12 +592,7 @@
+ 
+     driver = vaQueryVendorString(va_dpy);
+     virgl_info("Driver version: %s\n", driver ? driver : "<unknown>");
+-
+-    if (!driver || !strstr(driver, "Mesa Gallium")) {
+-        virgl_error("only supports mesa va drivers now\n");
+-        virgl_video_destroy();
+-        return -1;
+-    }
++    va_intel = driver && strstr(driver, "Intel iHD");
+ 
+     callbacks = cbs;
+ 
+@@ -597,24 +612,13 @@
+ /* When entrypoint equals VAEntrypointNone, only match profile */
+ static bool is_supported(VAProfile profile, VAEntrypoint entrypoint)
+ {
+-    /* The profiles and entrypoints that virgl video currently supported */
++    /* Only what works end to end; H.264, HEVC and AV1 decode give empty frames. */
+     static const struct virgl_video_supported_entry tbl[] = {
+-        {VAProfileMPEG2Simple,  {VAEntrypointVLD, 0}},
+-        {VAProfileMPEG2Main,    {VAEntrypointVLD, 0}},
+         {VAProfileH264ConstrainedBaseline,
+-                                {VAEntrypointVLD, VAEntrypointEncSlice, 0}},
+-        {VAProfileH264Main,     {VAEntrypointVLD, VAEntrypointEncSlice, 0}},
+-        {VAProfileH264High,     {VAEntrypointVLD, VAEntrypointEncSlice, 0}},
+-        {VAProfileHEVCMain,     {VAEntrypointVLD, VAEntrypointEncSlice, 0}},
+-        {VAProfileHEVCMain10,   {VAEntrypointVLD, VAEntrypointEncSlice, 0}},
+-        {VAProfileJPEGBaseline, {VAEntrypointVLD, 0}},
+-        {VAProfileVC1Simple,    {VAEntrypointVLD, 0}},
+-        {VAProfileVC1Main,      {VAEntrypointVLD, 0}},
+-        {VAProfileVC1Advanced,  {VAEntrypointVLD, 0}},
++                                {VAEntrypointEncSlice, VAEntrypointEncSliceLP, 0}},
++        {VAProfileH264Main,     {VAEntrypointEncSlice, VAEntrypointEncSliceLP, 0}},
++        {VAProfileH264High,     {VAEntrypointEncSlice, VAEntrypointEncSliceLP, 0}},
+         {VAProfileVP9Profile0,  {VAEntrypointVLD, 0}},
+-        {VAProfileVP9Profile2,  {VAEntrypointVLD, 0}},
+-        {VAProfileAV1Profile0,  {VAEntrypointVLD, 0}},
+-        {VAProfileAV1Profile1,  {VAEntrypointVLD, 0}},
+     };
+ 
+     for (unsigned i = 0; i < ARRAY_SIZE(tbl); i++) {
+@@ -723,6 +727,20 @@
+ 	    if (!is_supported(profiles[i], entrypoints[j]))
+ 		continue;
+ 
++            /* Mesa's drivers want packed slice headers, which no guest sends. */
++            if (!va_intel && (entrypoints[j] == VAEntrypointEncSlice ||
++                              entrypoints[j] == VAEntrypointEncSliceLP))
++                continue;
++
++            /* The guest sees one encoder; prefer the full one when both exist. */
++            if (entrypoints[j] == VAEntrypointEncSliceLP) {
++                bool has_full = false;
++                for (int k = 0; k < num_entrypoints; k++)
++                    has_full |= entrypoints[k] == VAEntrypointEncSlice;
++                if (has_full)
++                    continue;
++            }
++
+             fill_vcaps_entry(profiles[i], entrypoints[j],
+                     &caps->v2.video_caps[caps->v2.num_video_caps++]);
+         }
+@@ -734,12 +752,73 @@
+     return 0;
+ }
+ 
++static bool va_entrypoint_is_encode(VAEntrypoint entrypoint)
++{
++    return entrypoint == VAEntrypointEncSlice ||
++           entrypoint == VAEntrypointEncSliceLP;
++}
++
++static void destroy_va_context(struct virgl_video_codec *codec)
++{
++    if (codec->va_coded_buf)
++        vaDestroyBuffer(va_dpy, codec->va_coded_buf);
++    if (codec->va_ctx)
++        vaDestroyContext(va_dpy, codec->va_ctx);
++    if (codec->va_cfg)
++        vaDestroyConfig(va_dpy, codec->va_cfg);
++    codec->va_coded_buf = 0;
++    codec->va_ctx = 0;
++    codec->va_cfg = 0;
++}
++
++static int create_va_context(struct virgl_video_codec *codec)
++{
++    VAStatus va_stat;
++    bool enc = va_entrypoint_is_encode(codec->va_entrypoint);
++    VAConfigAttrib attrs[3] = {
++        { .type = VAConfigAttribRTFormat, .value = codec->va_rt_formats },
++    };
++    unsigned n = 1;
++
++    if (enc && codec->va_rc)
++        attrs[n++] = (VAConfigAttrib){ .type = VAConfigAttribRateControl,
++                                       .value = codec->va_rc };
++    /* SPS and PPS for Intel's driver are written here, see h264_encode_render_headers. */
++    if (enc && va_intel)
++        attrs[n++] = (VAConfigAttrib){ .type = VAConfigAttribEncPackedHeaders,
++                                       .value = VA_ENC_PACKED_HEADER_SEQUENCE |
++                                                VA_ENC_PACKED_HEADER_PICTURE };
++
++    va_stat = vaCreateConfig(va_dpy, codec->va_profile, codec->va_entrypoint, attrs,
++                             n, &codec->va_cfg);
++    if (VA_STATUS_SUCCESS != va_stat) {
++        virgl_error("create config failed, err = 0x%x\n", va_stat);
++        return -1;
++    }
++
++    va_stat = vaCreateContext(va_dpy, codec->va_cfg, codec->width, codec->height,
++                              VA_PROGRESSIVE, NULL, 0, &codec->va_ctx);
++    if (VA_STATUS_SUCCESS != va_stat) {
++        virgl_error("create context failed, err = 0x%x\n", va_stat);
++        return -1;
++    }
++
++    if (enc) {
++        vaCreateBuffer(va_dpy, codec->va_ctx, VAEncCodedBufferType,
++                       CODED_BUF_DEFAULT_SIZE(codec->width, codec->height),
++                       1, NULL, &codec->va_coded_buf);
++        virgl_info("encoder: entrypoint %d, %ux%u, rate control 0x%x of 0x%x\n",
++                   codec->va_entrypoint, codec->width, codec->height,
++                   codec->va_rc, codec->rc_modes);
++    }
++
++    return 0;
++}
++
+ struct virgl_video_codec *virgl_video_create_codec(
+         const struct virgl_video_create_codec_args *args)
+ {
+     VAStatus va_stat;
+-    VAConfigID cfg;
+-    VAContextID ctx;
+     VAConfigAttrib attr;
+     VAProfile profile;
+     VAEntrypoint entrypoint;
+@@ -760,27 +839,36 @@
+         return NULL;
+ 
+     attr.type = VAConfigAttribRTFormat;
+-    vaGetConfigAttributes(va_dpy, profile, entrypoint, &attr, 1);
++    attr.value = 0;
++    va_stat = vaGetConfigAttributes(va_dpy, profile, entrypoint, &attr, 1);
++    /* Some drivers only have the low-power encoder. */
++    if (entrypoint == VAEntrypointEncSlice &&
++        (va_stat != VA_STATUS_SUCCESS || !(attr.value & format))) {
++        entrypoint = VAEntrypointEncSliceLP;
++        attr.value = 0;
++        vaGetConfigAttributes(va_dpy, profile, entrypoint, &attr, 1);
++    }
+     if (!(attr.value & format)) {
+         virgl_error("format 0x%x not supported, supported formats: 0x%x\n",
+                   format, attr.value);
+         goto err;
+     }
+ 
+-    va_stat = vaCreateConfig(va_dpy, profile, entrypoint, &attr, 1, &cfg);
+-    if (VA_STATUS_SUCCESS != va_stat) {
+-        virgl_error("create config failed, err = 0x%x\n", va_stat);
+-        goto err;
++    codec->va_profile = profile;
++    codec->va_entrypoint = entrypoint;
++    codec->va_rt_formats = attr.value;
++    codec->width = args->width;
++    codec->height = args->height;
++    if (va_entrypoint_is_encode(entrypoint)) {
++        attr.type = VAConfigAttribRateControl;
++        attr.value = 0;
++        vaGetConfigAttributes(va_dpy, profile, entrypoint, &attr, 1);
++        codec->rc_modes = attr.value == VA_ATTRIB_NOT_SUPPORTED ? 0 : attr.value;
++        codec->va_rc = codec->rc_modes & VA_RC_CQP;
+     }
+-    codec->va_cfg = cfg;
+ 
+-    va_stat = vaCreateContext(va_dpy, cfg, args->width, args->height,
+-                                VA_PROGRESSIVE, NULL, 0, &ctx);
+-    if (VA_STATUS_SUCCESS != va_stat) {
+-        virgl_error("create context failed, err = 0x%x\n", va_stat);
++    if (create_va_context(codec))
+         goto err;
+-    }
+-    codec->va_ctx = ctx;
+ 
+     codec->profile = args->profile;
+     codec->level = args->level;
+@@ -791,12 +879,6 @@
+     codec->max_references = args->max_references;
+     codec->opaque = args->opaque;
+ 
+-    if (entrypoint == VAEntrypointEncSlice) {
+-        vaCreateBuffer(va_dpy, codec->va_ctx, VAEncCodedBufferType,
+-                       CODED_BUF_DEFAULT_SIZE(codec->width, codec->height),
+-                       1, NULL, &codec->va_coded_buf);
+-    }
+-
+     return codec;
+ 
+ err:
+@@ -939,6 +1021,19 @@
+     pic->BottomFieldOrderCnt  = 0;
+ }
+ 
++/* frame_num as the guest counts it; the SPS allows 16 bits. */
++static void h264_ref_picture(struct virgl_video_codec *codec, uint32_t frame_num,
++                             VAPictureH264 *pic)
++{
++    h264_init_picture(pic);
++    pic->picture_id = get_enc_ref_pic(codec, frame_num);
++    if (pic->picture_id == VA_INVALID_ID)
++        return;
++    pic->frame_idx = frame_num & 0xffff;
++    pic->flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
++    pic->TopFieldOrderCnt = codec->ref_poc[frame_num % ARRAY_SIZE(codec->ref_poc)];
++}
++
+ /*
+  * Refer to vlVaHandlePictureParameterBufferH264() in mesa,
+  * and comment out some unused parameters.
+@@ -1102,14 +1197,31 @@
+ 
+     /* CurrPic */
+     param->CurrPic.picture_id = get_enc_ref_pic(codec, desc->frame_num);
+-    //CurrPic.frame_idx;
++    param->CurrPic.frame_idx = desc->frame_num & 0xffff;
+     //CurrPic.flags;
+     param->CurrPic.TopFieldOrderCnt = desc->pic_order_cnt;
+     //CurrPic.BottomFieldOrderCnt;
++    codec->ref_poc[desc->frame_num % ARRAY_SIZE(codec->ref_poc)] = desc->pic_order_cnt;
+ 
+     /* ReferenceFrames */
+     for (i = 0; i < ARRAY_SIZE(param->ReferenceFrames); i++)
+         h264_init_picture(&param->ReferenceFrames[i]);
++    /* Intel's driver tracks its DPB from this list. */
++    if (va_intel && desc->picture_type != PIPE_H2645_ENC_PICTURE_TYPE_IDR) {
++        unsigned n = 0;
++        for (i = 0; i < ARRAY_SIZE(desc->ref_idx_l0_list) &&
++                    n < ARRAY_SIZE(param->ReferenceFrames); i++) {
++            VAPictureH264 ref;
++            bool dup = false;
++            h264_ref_picture(codec, desc->ref_idx_l0_list[i], &ref);
++            if (ref.picture_id == VA_INVALID_ID)
++                continue;
++            for (unsigned j = 0; j < n; j++)
++                dup |= param->ReferenceFrames[j].picture_id == ref.picture_id;
++            if (!dup)
++                param->ReferenceFrames[n++] = ref;
++        }
++    }
+ 
+     /* coded_buf */
+     param->coded_buf = codec->va_coded_buf;
+@@ -1117,7 +1229,7 @@
+     //pic_parameter_set_id;
+     //seq_parameter_set_id;
+     //last_picture;
+-    //frame_num
++    param->frame_num = desc->frame_num & 0xffff;
+     param->pic_init_qp = desc->quant_i_frames;
+     param->num_ref_idx_l0_active_minus1 = desc->num_ref_idx_l0_active_minus1;
+     param->num_ref_idx_l1_active_minus1 = desc->num_ref_idx_l1_active_minus1;
+@@ -1133,7 +1245,8 @@
+     //pic_fields.bits.weighted_bipred_idc
+     //pic_fields.bits.constrained_intra_pred_flag
+     //pic_fields.bits.transform_8x8_mode_flag
+-    //pic_fields.bits.deblocking_filter_control_present_flag
++    /* Intel's driver always writes disable_deblocking_filter_idc. */
++    param->pic_fields.bits.deblocking_filter_control_present_flag = 1;
+     //pic_fields.bits.redundant_pic_cnt_present_flag
+     //pic_fields.bits.pic_order_present_flag
+     //pic_fields.bits.pic_scaling_matrix_present_flag
+@@ -1182,7 +1295,7 @@
+     }
+ 
+     //pic_parameter_set_id;
+-    //idr_pic_id;
++    param->idr_pic_id = desc->idr_pic_id;
+     //pic_order_cnt_lsb;
+     //delta_pic_order_cnt_bottom;
+     //delta_pic_order_cnt[2];
+@@ -1199,19 +1312,8 @@
+ 
+     /* Reference List */
+     for (i = 0; i < 32; i++) {
+-        h264_init_picture(&param->RefPicList0[i]);
+-        h264_init_picture(&param->RefPicList1[i]);
+-
+-        param->RefPicList0[i].picture_id =
+-                    get_enc_ref_pic(codec, desc->ref_idx_l0_list[i]);
+-        param->RefPicList1[i].picture_id =
+-                    get_enc_ref_pic(codec, desc->ref_idx_l1_list[i]);
+-
+-        if (param->RefPicList0[i].picture_id != VA_INVALID_ID)
+-            param->RefPicList0[i].flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
+-
+-        if (param->RefPicList1[i].picture_id != VA_INVALID_ID)
+-            param->RefPicList1[i].flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
++        h264_ref_picture(codec, desc->ref_idx_l0_list[i], &param->RefPicList0[i]);
++        h264_ref_picture(codec, desc->ref_idx_l1_list[i], &param->RefPicList1[i]);
+     }
+ 
+     //luma_log2_weight_denom;
+@@ -1229,13 +1331,34 @@
+     //chroma_weight_l1[32][2];
+     //chroma_offset_l1[32][2];
+     param->cabac_init_idc = desc->pic_ctrl.enc_cabac_init_idc;
+-    //slice_qp_delta;
++    if (codec->rc_sw)
++        param->slice_qp_delta = codec->rc_qp - (int)desc->quant_i_frames;
+     //disable_deblocking_filter_idc;
+     //slice_alpha_c0_offset_div2;
+     //slice_beta_offset_div2;
+ 
+ }
+ 
++/* Intel's driver writes slice headers from these, against the SPS written here. */
++static void h264_fill_enc_seq_param_intel(
++                            struct virgl_video_codec *codec,
++                            const struct virgl_h264_enc_picture_desc *desc,
++                            VAEncSequenceParameterBufferH264 *param)
++{
++    if (!param->level_idc)
++        param->level_idc = 41;
++    param->intra_period = desc->intra_idr_period;
++    param->ip_period = 1;
++    param->bits_per_second = desc->rate_ctrl[0].target_bitrate;
++    param->picture_width_in_mbs = (codec->width + 15) / 16;
++    param->picture_height_in_mbs = (codec->height + 15) / 16;
++    param->seq_fields.bits.chroma_format_idc = 1;
++    param->seq_fields.bits.frame_mbs_only_flag = 1;
++    param->seq_fields.bits.direct_8x8_inference_flag = 1;
++    param->seq_fields.bits.log2_max_frame_num_minus4 = 12;
++    param->seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 = 12;
++}
++
+ /*
+  * Refer to vlVaHandleVAEncSequenceParameterBufferTypeH264() in mesa,
+  * and comment out some unused parameters.
+@@ -1259,6 +1382,10 @@
+     //picture_width_in_mbs;
+     //picture_height_in_mbs;
+ 
++    if (va_intel) {
++        param->max_num_ref_frames = MIN2(codec->max_references, 4);
++        h264_fill_enc_seq_param_intel(codec, desc, param);
++    }
+     /* seq_fields.bits */
+     //seq_fields.bits.chroma_format_idc
+     //seq_fields.bits.frame_mbs_only_flag
+@@ -1326,12 +1453,11 @@
+     (void)codec;
+     (void)source;
+ 
+-    param->bits_per_second = rc->peak_bitrate;
+-    if (desc->rate_ctrl[0].rate_ctrl_method !=
+-        PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT) {
+-        param->target_percentage = rc->target_bitrate *
+-                                   param->bits_per_second / 100.0;
+-    }
++    /* VA's target is a percentage of bits_per_second, which is the peak for VBR. */
++    param->bits_per_second = codec->va_rc == VA_RC_VBR && rc->peak_bitrate ?
++                             rc->peak_bitrate : rc->target_bitrate;
++    param->target_percentage = param->bits_per_second ?
++        (uint32_t)((uint64_t)rc->target_bitrate * 100 / param->bits_per_second) : 100;
+     //window_size;
+     //initial_qp;
+     param->min_qp = rc->min_qp;
+@@ -1453,6 +1579,41 @@
+     return err;
+ }
+ 
++static void h264_render_misc(struct virgl_video_codec *codec,
++                             VAEncMiscParameterType type,
++                             const void *data, size_t size)
++{
++    VAEncMiscParameterBuffer *misc_param;
++    VABufferID buf;
++
++    vaCreateBuffer(va_dpy, codec->va_ctx, VAEncMiscParameterBufferType,
++                   sizeof(VAEncMiscParameterBuffer) + size, 1, NULL, &buf);
++    vaMapBuffer(va_dpy, buf, (void **)&misc_param);
++    misc_param->type = type;
++    memcpy(misc_param->data, data, size);
++    vaUnmapBuffer(va_dpy, buf);
++    if (vaRenderPicture(va_dpy, codec->va_ctx, &buf, 1) != VA_STATUS_SUCCESS)
++        virgl_error("render h264 misc param %d failed\n", type);
++    vaDestroyBuffer(va_dpy, buf);
++}
++
++static void h264_encode_render_rate(
++                            struct virgl_video_codec *codec,
++                            struct virgl_video_buffer *source,
++                            const struct virgl_h264_enc_picture_desc *desc)
++{
++    VAEncMiscParameterRateControl rc_param;
++    VAEncMiscParameterFrameRate fr_param;
++
++    memset(&rc_param, 0, sizeof(rc_param));
++    memset(&fr_param, 0, sizeof(fr_param));
++    h264_fill_enc_misc_param_rate_ctrl(codec, source, desc, &rc_param);
++    h264_fill_enc_misc_param_frame_rate(codec, source, desc, &fr_param);
++    h264_render_misc(codec, VAEncMiscParameterTypeRateControl, &rc_param, sizeof(rc_param));
++    h264_render_misc(codec, VAEncMiscParameterTypeFrameRate, &fr_param, sizeof(fr_param));
++    codec->rc_bitrate = desc->rate_ctrl[0].target_bitrate;
++}
++
+ static int h264_encode_render_sequence(
+                             struct virgl_video_codec *codec,
+                             struct virgl_video_buffer *source,
+@@ -1461,57 +1622,21 @@
+     int err = 0;
+     VAStatus va_stat;
+     VAEncSequenceParameterBufferH264 seq_param;
+-    VAEncMiscParameterBuffer *misc_param;
+-    VABufferID seq_param_buf, rc_param_buf, fr_param_buf;
++    VABufferID seq_param_buf;
+ 
+     memset(&seq_param, 0, sizeof(seq_param));
+     h264_fill_enc_seq_param(codec, source, desc, &seq_param);
+     vaCreateBuffer(va_dpy, codec->va_ctx, VAEncSequenceParameterBufferType,
+                    sizeof(seq_param), 1, &seq_param, &seq_param_buf);
+ 
+-    vaCreateBuffer(va_dpy, codec->va_ctx, VAEncMiscParameterBufferType,
+-                   sizeof(VAEncMiscParameterBuffer) +
+-                   sizeof(VAEncMiscParameterRateControl), 1, NULL, &rc_param_buf);
+-    vaMapBuffer(va_dpy, rc_param_buf, (void **)&misc_param);
+-    misc_param->type = VAEncMiscParameterTypeRateControl;
+-    h264_fill_enc_misc_param_rate_ctrl(codec, source, desc,
+-                    (VAEncMiscParameterRateControl *)misc_param->data);
+-    vaUnmapBuffer(va_dpy, rc_param_buf);
+-
+-    vaCreateBuffer(va_dpy, codec->va_ctx, VAEncMiscParameterBufferType,
+-                   sizeof(VAEncMiscParameterBuffer) +
+-                   sizeof(VAEncMiscParameterFrameRate), 1, NULL, &fr_param_buf);
+-    vaMapBuffer(va_dpy, fr_param_buf, (void **)&misc_param);
+-    misc_param->type = VAEncMiscParameterTypeFrameRate;
+-    h264_fill_enc_misc_param_frame_rate(codec, source, desc,
+-                    (VAEncMiscParameterFrameRate *)misc_param->data);
+-    vaUnmapBuffer(va_dpy, fr_param_buf);
+-
+     va_stat = vaRenderPicture(va_dpy, codec->va_ctx, &seq_param_buf, 1);
+     if (VA_STATUS_SUCCESS != va_stat) {
+         virgl_error("render h264 sequence param failed, err = 0x%x\n", va_stat);
+         err = -1;
+-        goto error;
+-    }
+-
+-    va_stat = vaRenderPicture(va_dpy, codec->va_ctx, &rc_param_buf, 1);
+-    if (VA_STATUS_SUCCESS != va_stat) {
+-        virgl_error("render h264 rate control param failed, err = 0x%x\n", va_stat);
+-        err = -1;
+-        goto error;
+-    }
+-
+-    va_stat = vaRenderPicture(va_dpy, codec->va_ctx, &fr_param_buf, 1);
+-    if (VA_STATUS_SUCCESS != va_stat) {
+-        virgl_error("render h264 frame rate param failed, err = 0x%x\n", va_stat);
+-        err = -1;
+-        goto error;
+     }
+-
+-error:
+     vaDestroyBuffer(va_dpy, seq_param_buf);
+-    vaDestroyBuffer(va_dpy, rc_param_buf);
+-    vaDestroyBuffer(va_dpy, fr_param_buf);
++
++    h264_encode_render_rate(codec, source, desc);
+ 
+     return err;
+ }
+@@ -1566,13 +1691,250 @@
+     return 0;
+ }
+ 
++struct h264_bits {
++    uint8_t buf[256];
++    unsigned pos;
++};
++
++static void h264_put(struct h264_bits *b, unsigned n, uint32_t v)
++{
++    while (n--) {
++        if ((v >> n) & 1)
++            b->buf[b->pos / 8] |= 0x80 >> (b->pos % 8);
++        b->pos++;
++    }
++}
++
++static void h264_put_ue(struct h264_bits *b, uint32_t v)
++{
++    unsigned len = 0;
++    for (uint32_t t = v + 1; t > 1; t >>= 1)
++        len++;
++    h264_put(b, len, 0);
++    h264_put(b, len + 1, v + 1);
++}
++
++static void h264_put_se(struct h264_bits *b, int32_t v)
++{
++    h264_put_ue(b, v > 0 ? 2 * v - 1 : -2 * v);
++}
++
++/* Start code, NAL header and emulation prevention around an RBSP. */
++static unsigned h264_nal(uint8_t *out, unsigned nal_type, struct h264_bits *b)
++{
++    unsigned n = 0, zeros = 0;
++
++    h264_put(b, 1, 1);
++    while (b->pos % 8)
++        h264_put(b, 1, 0);
++
++    out[n++] = 0; out[n++] = 0; out[n++] = 0; out[n++] = 1;
++    out[n++] = 0x60 | nal_type;
++    for (unsigned i = 0; i < b->pos / 8; i++) {
++        if (zeros == 2 && b->buf[i] <= 3) {
++            out[n++] = 3;
++            zeros = 0;
++        }
++        out[n++] = b->buf[i];
++        zeros = b->buf[i] ? 0 : zeros + 1;
++    }
++    return n;
++}
++
++static unsigned h264_write_sps(uint8_t *out, VAProfile profile,
++                               const VAEncSequenceParameterBufferH264 *sps)
++{
++    struct h264_bits b = {0};
++    unsigned profile_idc = profile == VAProfileH264High ? 100 :
++                           profile == VAProfileH264Main ? 77 : 66;
++
++    h264_put(&b, 8, profile_idc);
++    h264_put(&b, 8, profile == VAProfileH264ConstrainedBaseline ? 0xc0 : 0);
++    h264_put(&b, 8, sps->level_idc);
++    h264_put_ue(&b, sps->seq_parameter_set_id);
++    if (profile_idc == 100) {
++        h264_put_ue(&b, sps->seq_fields.bits.chroma_format_idc);
++        h264_put_ue(&b, sps->bit_depth_luma_minus8);
++        h264_put_ue(&b, sps->bit_depth_chroma_minus8);
++        h264_put(&b, 1, 0);
++        h264_put(&b, 1, 0);
++    }
++    h264_put_ue(&b, sps->seq_fields.bits.log2_max_frame_num_minus4);
++    h264_put_ue(&b, sps->seq_fields.bits.pic_order_cnt_type);
++    if (sps->seq_fields.bits.pic_order_cnt_type == 0)
++        h264_put_ue(&b, sps->seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4);
++    h264_put_ue(&b, sps->max_num_ref_frames);
++    h264_put(&b, 1, 0);
++    h264_put_ue(&b, sps->picture_width_in_mbs - 1);
++    h264_put_ue(&b, sps->picture_height_in_mbs - 1);
++    h264_put(&b, 1, sps->seq_fields.bits.frame_mbs_only_flag);
++    h264_put(&b, 1, sps->seq_fields.bits.direct_8x8_inference_flag);
++    h264_put(&b, 1, sps->frame_cropping_flag);
++    if (sps->frame_cropping_flag) {
++        h264_put_ue(&b, sps->frame_crop_left_offset);
++        h264_put_ue(&b, sps->frame_crop_right_offset);
++        h264_put_ue(&b, sps->frame_crop_top_offset);
++        h264_put_ue(&b, sps->frame_crop_bottom_offset);
++    }
++    h264_put(&b, 1, 0);
++    return h264_nal(out, 7, &b);
++}
++
++static unsigned h264_write_pps(uint8_t *out, VAProfile profile,
++                               const VAEncPictureParameterBufferH264 *pps)
++{
++    struct h264_bits b = {0};
++
++    h264_put_ue(&b, pps->pic_parameter_set_id);
++    h264_put_ue(&b, pps->seq_parameter_set_id);
++    h264_put(&b, 1, pps->pic_fields.bits.entropy_coding_mode_flag);
++    h264_put(&b, 1, pps->pic_fields.bits.pic_order_present_flag);
++    h264_put_ue(&b, 0);
++    h264_put_ue(&b, pps->num_ref_idx_l0_active_minus1);
++    h264_put_ue(&b, pps->num_ref_idx_l1_active_minus1);
++    h264_put(&b, 1, pps->pic_fields.bits.weighted_pred_flag);
++    h264_put(&b, 2, pps->pic_fields.bits.weighted_bipred_idc);
++    h264_put_se(&b, (int)pps->pic_init_qp - 26);
++    h264_put_se(&b, 0);
++    h264_put_se(&b, pps->chroma_qp_index_offset);
++    h264_put(&b, 1, pps->pic_fields.bits.deblocking_filter_control_present_flag);
++    h264_put(&b, 1, pps->pic_fields.bits.constrained_intra_pred_flag);
++    h264_put(&b, 1, pps->pic_fields.bits.redundant_pic_cnt_present_flag);
++    if (profile == VAProfileH264High) {
++        h264_put(&b, 1, pps->pic_fields.bits.transform_8x8_mode_flag);
++        h264_put(&b, 1, 0);
++        h264_put_se(&b, pps->second_chroma_qp_index_offset);
++    }
++    return h264_nal(out, 8, &b);
++}
++
++static void h264_render_packed(struct virgl_video_codec *codec,
++                               VAEncPackedHeaderType type,
++                               const uint8_t *data, unsigned size)
++{
++    VAEncPackedHeaderParameterBuffer hdr = {
++        .type = type,
++        .bit_length = size * 8,
++        .has_emulation_bytes = 1,
++    };
++    VABufferID bufs[2];
++
++    vaCreateBuffer(va_dpy, codec->va_ctx, VAEncPackedHeaderParameterBufferType,
++                   sizeof(hdr), 1, &hdr, &bufs[0]);
++    vaCreateBuffer(va_dpy, codec->va_ctx, VAEncPackedHeaderDataBufferType,
++                   size, 1, (void *)data, &bufs[1]);
++    if (vaRenderPicture(va_dpy, codec->va_ctx, bufs, 2) != VA_STATUS_SUCCESS)
++        virgl_error("render h264 packed header failed\n");
++    vaDestroyBuffer(va_dpy, bufs[0]);
++    vaDestroyBuffer(va_dpy, bufs[1]);
++}
++
++/* Intel's driver leaves SPS/PPS to the application. */
++static void h264_encode_render_headers(
++                            struct virgl_video_codec *codec,
++                            struct virgl_video_buffer *source,
++                            const struct virgl_h264_enc_picture_desc *desc)
++{
++    VAEncSequenceParameterBufferH264 seq_param;
++    VAEncPictureParameterBufferH264 pic_param;
++    VAProfile profile = va_profile_from_pipe(codec->profile);
++    uint8_t nal[300];
++
++    memset(&seq_param, 0, sizeof(seq_param));
++    memset(&pic_param, 0, sizeof(pic_param));
++    h264_fill_enc_seq_param(codec, source, desc, &seq_param);
++    h264_fill_enc_picture_param(codec, source, desc, &pic_param);
++
++    h264_render_packed(codec, VAEncPackedHeaderSequence, nal,
++                       h264_write_sps(nal, profile, &seq_param));
++    h264_render_packed(codec, VAEncPackedHeaderPicture, nal,
++                       h264_write_pps(nal, profile, &pic_param));
++}
++
++static uint32_t va_rc_from_pipe(uint8_t method)
++{
++    switch (method) {
++    case PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT:
++    case PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT_SKIP:
++        return VA_RC_CBR;
++    case PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE:
++    case PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE_SKIP:
++        return VA_RC_VBR;
++    default:
++        return VA_RC_CQP;
++    }
++}
++
++/* The rate control mode only arrives with the first picture, so the config may need redoing. */
++static void h264_encode_select_rc(struct virgl_video_codec *codec,
++                                  const struct virgl_h264_enc_picture_desc *desc)
++{
++    const struct virgl_h264_enc_rate_control *rc = &desc->rate_ctrl[0];
++    uint32_t want = va_rc_from_pipe(rc->rate_ctrl_method);
++
++    codec->rc_sw = false;
++    if (want != VA_RC_CQP && !(codec->rc_modes & want)) {
++        codec->rc_sw = rc->target_bitrate > 0;
++        want = VA_RC_CQP;
++    }
++    want &= codec->rc_modes;
++
++    if (want != codec->va_rc) {
++        codec->va_rc = want;
++        codec->rc_bitrate = 0;
++        destroy_va_context(codec);
++        if (!create_va_context(codec))
++            vaBeginPicture(va_dpy, codec->va_ctx, codec->buffer->va_sfc);
++    }
++
++    if (codec->rc_sw) {
++        codec->rc_fps = rc->frame_rate_num && rc->frame_rate_den ?
++                        MAX2(rc->frame_rate_num / rc->frame_rate_den, 1) : 30;
++        codec->rc_frame_bits = rc->target_bitrate / codec->rc_fps;
++        codec->rc_min_qp = rc->min_qp ? (int)rc->min_qp : 10;
++        codec->rc_max_qp = rc->max_qp && rc->max_qp <= 51 ? (int)rc->max_qp : 51;
++        if (!codec->rc_qp)
++            codec->rc_qp = 32;
++        codec->rc_qp = MAX2(MIN2(codec->rc_qp, codec->rc_max_qp), codec->rc_min_qp);
++        codec->rc_last_idr = desc->picture_type == PIPE_H2645_ENC_PICTURE_TYPE_IDR;
++    }
++}
++
++/* Next frame's QP from this frame's size and a one-second bit budget. */
++static void encode_rate_update(struct virgl_video_codec *codec, int64_t bits)
++{
++    int64_t frame = codec->rc_frame_bits, second = frame * codec->rc_fps, goal;
++    double r;
++
++    if (!codec->rc_sw || !frame)
++        return;
++
++    codec->rc_bucket = MAX2(MIN2(codec->rc_bucket + bits - frame, second), -second);
++    /* An IDR frame is expected to cost about four P frames. */
++    goal = codec->rc_last_idr ? frame * 4 :
++           MAX2(frame - codec->rc_bucket / codec->rc_fps, frame / 2);
++    /* Bits roughly halve every 6 QP; move half way, at most 3 steps. */
++    r = (double)bits / goal;
++    codec->rc_qp += r >= 1.782 ? 3 : r >= 1.414 ? 2 : r >= 1.122 ? 1 :
++                    codec->rc_last_idr ? 0 :
++                    r <= 0.561 ? -3 : r <= 0.707 ? -2 : r <= 0.891 ? -1 : 0;
++    codec->rc_qp = MAX2(MIN2(codec->rc_qp, codec->rc_max_qp), codec->rc_min_qp);
++}
++
+ static int h264_encode_bitstream(
+                             struct virgl_video_codec *codec,
+                             struct virgl_video_buffer *source,
+                             const struct virgl_h264_enc_picture_desc *desc)
+ {
++    h264_encode_select_rc(codec, desc);
++
+     if (desc->picture_type == PIPE_H2645_ENC_PICTURE_TYPE_IDR) {
+         h264_encode_render_sequence(codec, source, desc);
++        if (va_intel)
++            h264_encode_render_headers(codec, source, desc);
++    } else if ((codec->va_rc & (VA_RC_CBR | VA_RC_VBR)) &&
++               desc->rate_ctrl[0].target_bitrate != codec->rc_bitrate) {
++        h264_encode_render_rate(codec, source, desc);
+     }
+ 
+     h264_encode_render_picture(codec, source, desc);
+--- a/src/vrend/virgl_video.h
++++ b/src/vrend/virgl_video.h
+@@ -93,7 +93,7 @@
+         uint32_t drm_format;
+         int fd;
+         uint32_t size;
+-        int modifier;
++        uint64_t modifier;
+         uint32_t offset;
+         uint32_t pitch;
+     } planes[4];
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -1778,7 +1778,8 @@
+    uint32_t handle     = get_buf_entry(buf, VIRGL_CREATE_VIDEO_CODEC_HANDLE);
+    uint32_t profile    = get_buf_entry(buf, VIRGL_CREATE_VIDEO_CODEC_PROFILE);
+    uint32_t entrypoint = get_buf_entry(buf, VIRGL_CREATE_VIDEO_CODEC_ENTRYPOINT);
+-   uint32_t chroma_fmt = get_buf_entry(buf, VIRGL_CREATE_VIDEO_CODEC_CHROMA_FMT);
++   /* Guests only ever ask for 4:2:0, but Mesa renumbered the value it sends. */
++   uint32_t chroma_fmt = PIPE_VIDEO_CHROMA_FORMAT_420;
+    uint32_t level      = get_buf_entry(buf, VIRGL_CREATE_VIDEO_CODEC_LEVEL);
+    uint32_t width      = get_buf_entry(buf, VIRGL_CREATE_VIDEO_CODEC_WIDTH);
+    uint32_t height     = get_buf_entry(buf, VIRGL_CREATE_VIDEO_CODEC_HEIGHT);
+--- a/src/vrend/vrend_formats.c
++++ b/src/vrend/vrend_formats.c
+@@ -55,7 +55,6 @@
+ /* fill the format table */
+ static struct vrend_format_table base_rgba_formats[] =
+   {
+-    { VIRGL_FORMAT_R8G8_R8B8_UNORM, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, NO_SWIZZLE, view_class_32 },
+     { VIRGL_FORMAT_R8G8B8X8_UNORM, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, RGB1_SWIZZLE, view_class_32 },
+     { VIRGL_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, NO_SWIZZLE, view_class_32 },
+ 
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -2790,6 +2790,12 @@
+       else if (view->format != view->texture->base.format)
+          needs_view = true;
+ 
++      /* Imported planes can arrive with first_layer past last_layer. */
++      if (view->texture->base.array_size <= 1 &&
++          view->u.tex.first_layer > view->u.tex.last_layer) {
++         view->u.tex.first_layer = view->u.tex.last_layer = 0;
++      }
++
+       if (view->u.tex.first_layer > 0 || view->u.tex.first_level > 0)
+          needs_view = true;
+ 
+--- a/src/vrend/vrend_video.c
++++ b/src/vrend/vrend_video.c
+@@ -166,13 +166,18 @@
+ 
+         /* dmabuf -> eglimage */
+         if (EGL_NO_IMAGE_KHR == plane->egl_image) {
+-            EGLint img_attrs[16] = {
++            EGLint img_attrs[20] = {
+                 EGL_LINUX_DRM_FOURCC_EXT,       dmabuf->planes[i].drm_format,
+                 EGL_WIDTH,                      dmabuf->width / (i + 1),
+                 EGL_HEIGHT,                     dmabuf->height / (i + 1),
+                 EGL_DMA_BUF_PLANE0_FD_EXT,      dmabuf->planes[i].fd,
+                 EGL_DMA_BUF_PLANE0_OFFSET_EXT,  dmabuf->planes[i].offset,
+                 EGL_DMA_BUF_PLANE0_PITCH_EXT,   dmabuf->planes[i].pitch,
++                /* Tiled surfaces (Intel) read as garbage without this. */
++                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
++                    (EGLint)(dmabuf->planes[i].modifier & 0xffffffff),
++                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
++                    (EGLint)(dmabuf->planes[i].modifier >> 32),
+                 EGL_NONE
+             };
+ 
+@@ -227,13 +232,18 @@
+ 
+         /* dmabuf -> eglimage */
+         if (EGL_NO_IMAGE_KHR == plane->egl_image) {
+-            EGLint img_attrs[16] = {
++            EGLint img_attrs[20] = {
+                 EGL_LINUX_DRM_FOURCC_EXT,       dmabuf->planes[i].drm_format,
+                 EGL_WIDTH,                      dmabuf->width / (i + 1),
+                 EGL_HEIGHT,                     dmabuf->height / (i + 1),
+                 EGL_DMA_BUF_PLANE0_FD_EXT,      dmabuf->planes[i].fd,
+                 EGL_DMA_BUF_PLANE0_OFFSET_EXT,  dmabuf->planes[i].offset,
+                 EGL_DMA_BUF_PLANE0_PITCH_EXT,   dmabuf->planes[i].pitch,
++                /* Tiled surfaces (Intel) read as garbage without this. */
++                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
++                    (EGLint)(dmabuf->planes[i].modifier & 0xffffffff),
++                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
++                    (EGLint)(dmabuf->planes[i].modifier >> 32),
+                 EGL_NONE
+             };
+ 
+@@ -265,6 +275,8 @@
+ 
+     glBindTexture(GL_TEXTURE_2D, 0);
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    /* The encoder reads the surface next; the copy must have landed. */
++    glFinish();
+ 
+     return 0;
+ }

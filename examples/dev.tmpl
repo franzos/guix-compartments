@@ -1,0 +1,56 @@
+;; -*- mode: scheme -*-
+;;
+;; A headless development compartment with Claude Code, reached over vsock.
+;; claude-code comes from the panther channel, which has to be on the load
+;; path.
+;;
+;;   ssh -o ProxyCommand='socat - VSOCK-CONNECT:3:22' dev@dev
+;;
+;; Run it without a host service:
+;;
+;;   COMPARTMENTS_RUNTIME_DIRECTORY=$XDG_RUNTIME_DIR/compartments \
+;;   COMPARTMENTS_STATE_DIRECTORY=$HOME/.local/state/compartments \
+;;   $(guix build -L . -e '(begin (use-modules (compartments vm))
+;;                           (compartment-launcher (load "examples/dev.tmpl")))')
+;;
+;; Or add it to a host:
+;;
+;;   (service compartments-service-type
+;;            (compartments-configuration (compartments (list dev))))
+
+(use-modules (gnu)
+             (gnu packages version-control)
+             (gnu services ssh)
+             (compartments guest)
+             (compartments vm)
+             (px packages ai))
+
+(define ssh-key
+  (local-file (or (getenv "COMPARTMENT_SSH_KEY")
+                  (string-append (getenv "HOME") "/.ssh/id_ed25519.pub"))
+              "dev.pub"))
+
+(compartment
+  (name "dev")
+  (memory 4096)
+  (cpus 4)
+  (state-size "20G")
+  (vsock-cid 3)
+  (upstream 'host)
+  (writable-store? #t)
+  (operating-system
+    (operating-system
+      (inherit %base-guest)
+      (host-name "dev")
+      (users (cons (user-account
+                    (name "dev")
+                    (group "users"))
+                   %base-user-accounts))
+      (packages (cons* claude-code git %base-packages))
+      (services
+       (cons* (service openssh-service-type
+                       (openssh-configuration
+                        (password-authentication? #f)
+                        (authorized-keys `(("dev" ,ssh-key)))))
+              (service vsock-ssh-service-type)
+              %base-services)))))

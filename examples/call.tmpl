@@ -1,0 +1,169 @@
+;; -*- mode: scheme -*-
+;;
+;; A compartment for video calls: one browser filling a compositor, with a
+;; GPU-rendered screen, sound, a microphone and the webcam.  Run it from a
+;; desktop session, the way examples/dev.tmpl describes.
+;;
+;; The webcam ID is the one of a Framework Laptop 13; `lsusb` shows yours.
+;; Without the host service, your user needs write access to the device.
+;;
+;; The browser wants more than a compositor: a PulseAudio-style sound server
+;; for sound and microphone, and PipeWire with a desktop portal to share its
+;; screen.  The session services below provide both, all as user "call".
+
+(use-modules (gnu)
+             (gnu packages chromium)
+             (gnu packages fonts)
+             (gnu packages freedesktop)
+             (gnu packages glib)
+             (gnu packages linux)
+             (gnu packages video)
+             (gnu packages window-management)
+             (gnu services desktop)
+             (gnu services shepherd)
+             (compartments guest)
+             (compartments vm))
+
+(define %runtime-directory "/run/user/call")
+
+(define %environment
+  (list (string-append "XDG_RUNTIME_DIR=" %runtime-directory)
+        "HOME=/home/call"
+        "PATH=/run/current-system/profile/bin"
+        "XDG_DATA_DIRS=/run/current-system/profile/share"
+        (string-append "DBUS_SESSION_BUS_ADDRESS=unix:path="
+                       %runtime-directory "/bus")))
+
+(define* (session-service name requirement command
+                          #:optional (environment '()))
+  "Return a service that runs COMMAND, a gexp list, in the call user's
+session, with ENVIRONMENT added to its environment variables."
+  (shepherd-service
+   (provision (list name))
+   (requirement requirement)
+   (start #~(make-forkexec-constructor
+             #$command
+             #:user "call" #:group "users"
+             #:supplementary-groups '("seat" "video" "audio")
+             #:log-file #$(string-append "/var/log/" (symbol->string name)
+                                         ".log")
+             #:environment-variables
+             '#$(append environment %environment)))
+   (stop #~(make-kill-destructor))))
+
+;; A resized window on the host shows up as a new preferred mode, which sway
+;; neither lists nor switches to by itself.
+(define %follow-window
+  (mixed-text-file
+   "follow-window"
+   "udevadm monitor --udev --subsystem-match=drm | while read -r event; do\n"
+   "  " sway "/bin/swaymsg -- output Virtual-1 mode --custom"
+   " \"$(head -n 1 /sys/class/drm/card0-Virtual-1/modes)\"\n"
+   "done\n"))
+
+(define %session
+  (list (shepherd-service
+         (provision '(runtime-directory))
+         (requirement '(user-processes user-homes))
+         (one-shot? #t)
+         (start #~(lambda _
+                    (let ((account (getpwnam "call")))
+                      (unless (file-exists? "/run/user")
+                        (mkdir "/run/user"))
+                      (unless (file-exists? #$%runtime-directory)
+                        (mkdir #$%runtime-directory))
+                      (chown #$%runtime-directory (passwd:uid account)
+                             (passwd:gid account))
+                      (chmod #$%runtime-directory #o700)
+                      #t))))
+        ;; The portal starts on demand, on this bus.
+        (session-service
+         'session-bus '(runtime-directory)
+         #~(list #$(file-append dbus "/bin/dbus-daemon") "--session"
+                 "--nofork"
+                 #$(string-append "--address=unix:path=" %runtime-directory
+                                  "/bus")))
+        (session-service
+         'pipewire '(session-bus)
+         #~(list #$(file-append pipewire "/bin/pipewire")))
+        (session-service
+         'wireplumber '(pipewire)
+         #~(list #$(file-append wireplumber "/bin/wireplumber")))
+        (session-service
+         'pipewire-pulse '(pipewire)
+         #~(list #$(file-append pipewire "/bin/pipewire-pulse")))
+        ;; sway and not a kiosk compositor like cage: with cage, a shared
+        ;; screen froze on its first frame.
+        (session-service
+         'kiosk '(seatd wireplumber pipewire-pulse)
+         #~(list #$(file-append sway "/bin/sway")
+                 ;; The virtual GPU is not on sway's list either.
+                 "--unsupported-gpu" "-c"
+                 #$(mixed-text-file
+                    "sway.conf"
+                    "default_border none\nhide_edge_borders both\n"
+                    "exec sh " %follow-window "\n"
+                    ;; Chromium can't load libva itself; without it, video runs
+                    ;; on the CPU.
+                    "exec env LD_LIBRARY_PATH=" libva "/lib "
+                    ungoogled-chromium "/bin/chromium"
+                    " --ozone-platform=wayland"
+                    ;; The virtual GPU is not on Chromium's list.
+                    " --ignore-gpu-blocklist --no-first-run"
+                    ;; ungoogled-chromium keeps calls off UDP by default.
+                    " --webrtc-ip-handling-policy=default"
+                    ;; Decoding needs no flag; hardware encoding is off by
+                    ;; default.
+                    " --enable-features=AcceleratedVideoEncoder\n"))
+         ;; The cursor image the virtual GPU hands to QEMU comes out upside
+         ;; down, which puts the arrow 63 pixels below the pointer.  Have the
+         ;; compositor draw the cursor itself.
+         '("WLR_NO_HARDWARE_CURSORS=1"))
+        ;; It captures the compositor's one screen, so there is nothing to
+        ;; choose.  Guix's build does not look in /etc/xdg, hence "-c".
+        (session-service
+         'screen-sharing '(kiosk pipewire)
+         #~(list #$(file-append xdg-desktop-portal-wlr
+                                "/libexec/xdg-desktop-portal-wlr")
+                 "-c" #$(plain-file "config" "[screencast]
+chooser_type=none
+output_name=Virtual-1
+"))
+         '("WAYLAND_DISPLAY=wayland-1"))))
+
+(define %configuration
+  `(;; Screen sharing goes to the portal's back-end for wlroots compositors.
+    ("xdg/xdg-desktop-portal/portals.conf"
+     ,(plain-file "portals.conf" "[preferred]\ndefault=wlr\n"))
+    ;; ungoogled-chromium forgets cookies when it exits, logins included.
+    ("chromium/policies/managed/cookies.json"
+     ,(plain-file "cookies.json" "{ \"DefaultCookiesSetting\": 1 }\n"))))
+
+(compartment
+  (name "call")
+  (memory 4096)
+  (cpus 4)
+  (state-size "4G")
+  (upstream 'host)
+  (level 'min)
+  (graphics 'accelerated)
+  (sound? #t)
+  (microphone? #t)
+  (usb-devices '("32ac:001c"))
+  (operating-system
+    (operating-system
+      (inherit %base-guest)
+      (host-name "call")
+      (users (cons (user-account
+                    (name "call")
+                    (group "users")
+                    (supplementary-groups '("seat" "video" "audio")))
+                   %base-user-accounts))
+      (packages (cons* ungoogled-chromium font-dejavu font-liberation
+                       xdg-desktop-portal xdg-desktop-portal-wlr
+                       %base-packages))
+      (services
+       (cons* (service seatd-service-type)
+              (simple-service 'session shepherd-root-service-type %session)
+              (simple-service 'configuration etc-service-type %configuration)
+              %base-services)))))

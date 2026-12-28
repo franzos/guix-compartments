@@ -1,0 +1,43 @@
+;; -*- mode: scheme -*-
+;;
+;; A terminal whose windows show on the host's desktop next to its own, one
+;; host window per guest window.  Add it to a host and open it with:
+;;
+;;   compartment open term
+;;
+;; Closing the last terminal ends the session; the compartment keeps running.
+;; Files go in and out with "compartment copy-in term FILE..." and
+;; "compartment copy-out term", through ~/inbox and ~/outbox in the guest.
+
+(use-modules (gnu)
+             (gnu packages fonts)
+             (gnu packages terminals)
+             (compartments guest)
+             (compartments vm))
+
+(compartment
+  (name "term")
+  (vsock-cid 4)
+  (level 'min)
+  (graphics 'software)
+  (display 'windows)
+  (sound? #t)
+  (operating-system
+    (operating-system
+      (inherit %base-guest)
+      (host-name "term")
+      (users (cons (user-account
+                    (name "term")
+                    (group "users")
+                    (supplementary-groups '("audio")))
+                   %base-user-accounts))
+      (packages (cons* foot font-dejavu %base-packages))
+      (services
+       (cons* (service window-session-service-type
+                       (window-session-configuration
+                         (user "term")
+                         (command (list (file-append foot "/bin/foot")))))
+              (service transfers-service-type
+                       (transfers-configuration
+                         (user "term")))
+              %base-services)))))

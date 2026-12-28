@@ -1,0 +1,473 @@
+;; -*- mode: scheme -*-
+;;
+;; Run with:
+;;
+;;   guix build -L . -f tests/levels.guile
+;;
+;; A failed assertion fails the build.
+;;
+;; Guix loads every .scm file of a channel as a module, which this isn't.
+
+(use-modules (compartments guest)
+             (compartments levels)
+             (compartments records)
+             (compartments vm)
+             (gnu services)
+             (gnu services base)
+             (gnu system)
+             (guix diagnostics)
+             (guix gexp)
+             (ice-9 format)
+             (srfi srfi-1)
+             (srfi srfi-34)
+             (srfi srfi-64))
+
+(define-syntax-rule (box field ...)
+  (compartment
+    (name "box")
+    ;; Never looked at by the resolver.
+    (operating-system #f)
+    field ...))
+
+(define (options record)
+  (list (compartment-level record)
+        (compartment-graphics record)
+        (compartment-video? record)
+        (compartment-display record)
+        (compartment-transfers record)))
+
+(define (error-message thunk)
+  (guard (e ((formatted-message? e)
+             (apply format #f (formatted-message-string e)
+                    (formatted-message-arguments e))))
+    (thunk)
+    #f))
+
+;; Any other exception, or another message, fails the test.
+(define-syntax-rule (test-raises name text expression)
+  (test-assert name
+    (let ((message (error-message (lambda () expression))))
+      (and message (string-contains message text)))))
+
+;; Only failures are printed.
+(define %runner
+  (let ((runner (test-runner-null)))
+    (test-runner-on-test-end! runner
+      (lambda (runner)
+        (when (memq (test-result-kind runner) '(fail xpass))
+          (format (current-error-port) "FAIL: ~a~%"
+                  (test-runner-test-name runner)))))
+    runner))
+
+(test-runner-current %runner)
+(test-begin "levels")
+
+;; The table, for a compartment that leaves graphics to the level.
+(test-equal "min defaults"
+  '(min accelerated #t desktop shared)
+  (options (resolve-compartment (box (graphics #t)) 'min)))
+(test-equal "med defaults"
+  '(med software #f desktop explicit)
+  (options (resolve-compartment (box (graphics #t)) 'med)))
+(test-equal "max defaults"
+  '(max software #f desktop explicit)
+  (options (resolve-compartment (box (graphics #t)) 'max)))
+(test-equal "default level is med"
+  '(med software #f desktop explicit)
+  (options (resolve-compartment (box (graphics #t)))))
+(test-equal "usb-devices allowed at min"
+  '("32ac:001c")
+  (compartment-usb-devices
+   (resolve-compartment (box (usb-devices '("32ac:001c"))) 'min)))
+(test-equal "usb-devices allowed at med"
+  '("32ac:001c")
+  (compartment-usb-devices
+   (resolve-compartment (box (usb-devices '("32ac:001c"))) 'med)))
+
+;; Headless, at every level.
+(for-each (lambda (level)
+            (test-equal (format #f "headless at ~a" level)
+              (list level #f #f 'desktop 'none)
+              (options (resolve-compartment (box) level))))
+          '(min med max))
+
+;; Explicit values are kept.
+(test-equal "video? #f kept at min"
+  '(min accelerated #f desktop shared)
+  (options (resolve-compartment (box (graphics 'accelerated) (video? #f))
+                                'min)))
+(test-equal "software graphics kept at min, without video"
+  '(min software #f desktop shared)
+  (options (resolve-compartment (box (graphics 'software)) 'min)))
+(test-equal "transfers 'none kept at min"
+  'none
+  (compartment-transfers
+   (resolve-compartment (box (graphics #t) (transfers 'none)) 'min)))
+(test-equal "transfers 'explicit kept at min"
+  'explicit
+  (compartment-transfers
+   (resolve-compartment (box (graphics #t) (transfers 'explicit)) 'min)))
+(test-equal "own level replaces the host's"
+  '(min accelerated #t desktop shared)
+  (options (resolve-compartment (box (level 'min) (graphics #t)) 'max)))
+(test-equal "sound, microphone and usb-devices untouched"
+  '(#t #t ("32ac:001c"))
+  (let ((resolved (resolve-compartment
+                   (box (graphics #t) (sound? #t) (microphone? #t)
+                        (usb-devices '("32ac:001c")))
+                   'min)))
+    (list (compartment-sound? resolved)
+          (compartment-microphone? resolved)
+          (compartment-usb-devices resolved))))
+
+(for-each (lambda (level)
+            (test-equal (format #f "headless with explicit values at ~a" level)
+              (list level #f #f 'desktop 'none)
+              (options (resolve-compartment
+                        (box (video? #f) (display 'desktop) (transfers 'none))
+                        level))))
+          '(min med max))
+
+(for-each (lambda (name)
+            (test-raises (format #f "name ~s" name)
+              "the name may only have"
+              (resolve-compartment
+               (compartment (name name) (operating-system #f)))))
+          '("" "-rf" "a b" "a/b" "Call" "a\nb"))
+
+;; Incoherent, whatever the exceptions.
+(test-raises "video? without graphics"
+  "video? #t needs"
+  (resolve-compartment (box (video? #t) (exceptions '(video?))) 'min))
+(test-raises "video? with software graphics"
+  "video? #t needs"
+  (resolve-compartment (box (graphics 'software) (video? #t)) 'min))
+(test-raises "microphone without sound"
+  "microphone? #t needs"
+  (resolve-compartment (box (microphone? #t)) 'min))
+(test-raises "writable store without a state volume"
+  "needs a state volume"
+  (resolve-compartment (box (writable-store? #t) (state-size #f)) 'min))
+(test-raises "windows without graphics"
+  "display 'windows needs graphics"
+  (resolve-compartment (box (display 'windows)) 'min))
+(test-raises "explicit transfers without graphics"
+  "transfers 'explicit needs graphics"
+  (resolve-compartment (box (transfers 'explicit)) 'min))
+(test-raises "shared transfers without graphics"
+  "transfers 'shared needs graphics"
+  (resolve-compartment (box (transfers 'shared)) 'min))
+(test-raises "idle-stop without graphics"
+  "idle-stop needs graphics"
+  (resolve-compartment (box (idle-stop 10)) 'min))
+(test-raises "idle-stop of zero minutes"
+  "idle-stop is 0; use #f or a number of minutes"
+  (resolve-compartment (box (graphics #t) (idle-stop 0))))
+(test-raises "idle-stop not a number"
+  "idle-stop is #t; use #f or a number of minutes"
+  (resolve-compartment (box (graphics #t) (idle-stop #t))))
+(test-raises "idle-stop in seconds"
+  "idle-stop is 1.5; use #f or a number of minutes"
+  (resolve-compartment (box (graphics #t) (idle-stop 1.5))))
+(test-equal "idle-stop with graphics"
+  10
+  (compartment-idle-stop
+   (resolve-compartment (box (graphics #t) (idle-stop 10)))))
+(test-raises "exception typo"
+  "unknown exception 'grahpics"
+  (resolve-compartment (box (exceptions '(grahpics))) 'min))
+(test-raises "exception that cannot violate"
+  "unknown exception 'sound?"
+  (resolve-compartment (box (exceptions '(sound?))) 'min))
+(test-raises "unknown host level"
+  "unknown level 'high"
+  (resolve-compartment (box) 'high))
+(test-raises "unknown compartment level"
+  "compartment \"box\": unknown level 'high"
+  (resolve-compartment (box (level 'high) (graphics #t)) 'med))
+(test-raises "unknown graphics"
+  "unknown graphics 'gl"
+  (resolve-compartment (box (graphics 'gl)) 'min))
+
+;; Violations, without and with the exception.
+(test-raises "accelerated at med"
+  "graphics 'accelerated is not allowed at level med"
+  (resolve-compartment (box (graphics 'accelerated)) 'med))
+(test-equal "accelerated at med, excepted, video off"
+  '(med accelerated #f desktop explicit)
+  (options (resolve-compartment (box (graphics 'accelerated)
+                                     (exceptions '(graphics)))
+                                'med)))
+(test-equal "accelerated with video at med, excepted"
+  '(med accelerated #t desktop explicit)
+  (options (resolve-compartment (box (graphics 'accelerated) (video? #t)
+                                     (exceptions '(graphics)))
+                                'med)))
+(test-raises "accelerated at max"
+  "graphics 'accelerated is not allowed at level max"
+  (resolve-compartment (box (graphics 'accelerated)) 'max))
+(test-equal "accelerated at max, excepted"
+  '(max accelerated #f desktop explicit)
+  (options (resolve-compartment (box (graphics 'accelerated)
+                                     (exceptions '(graphics)))
+                                'max)))
+(test-raises "video at max"
+  "video? #t is not allowed at level max; set (level 'min)"
+  (resolve-compartment (box (graphics 'accelerated) (video? #t)
+                            (exceptions '(graphics)))
+                       'max))
+(test-equal "video at max, excepted"
+  '(max accelerated #t desktop explicit)
+  (options (resolve-compartment (box (graphics 'accelerated) (video? #t)
+                                     (exceptions '(graphics video?)))
+                                'max)))
+(test-raises "usb-devices at max"
+  "usb-devices '(\"32ac:001c\") is not allowed at level max"
+  (resolve-compartment (box (usb-devices '("32ac:001c"))) 'max))
+(test-equal "usb-devices at max, excepted"
+  '("32ac:001c")
+  (compartment-usb-devices
+   (resolve-compartment (box (usb-devices '("32ac:001c"))
+                             (exceptions '(usb-devices)))
+                        'max)))
+(test-raises "shared transfers at max"
+  "transfers 'shared is not allowed at level max"
+  (resolve-compartment (box (graphics #t) (transfers 'shared)) 'max))
+(test-equal "shared transfers at max, excepted"
+  'shared
+  (compartment-transfers
+   (resolve-compartment (box (graphics #t) (transfers 'shared)
+                             (exceptions '(transfers)))
+                        'max)))
+(test-equal "violation message"
+  "compartment \"box\": graphics 'accelerated is not allowed at level max; \
+set (level 'min) or (exceptions '(graphics))\n"
+  (error-message
+   (lambda ()
+     (resolve-compartment (box (graphics 'accelerated)) 'max))))
+(test-equal "violation message suggests the nearest level"
+  "compartment \"box\": usb-devices '(\"32ac:001c\") is not allowed at level \
+max; set (level 'med) or (exceptions '(usb-devices))\n"
+  (error-message
+   (lambda ()
+     (resolve-compartment (box (usb-devices '("32ac:001c"))) 'max))))
+;; Per-app windows.
+(define-syntax-rule (windows field ...)
+  (box (graphics #t) (vsock-cid 3) (display 'windows) field ...))
+
+(test-equal "windows at min"
+  '(min software #f windows shared)
+  (options (resolve-compartment (windows) 'min)))
+(test-equal "windows at min, transfers 'shared set"
+  '(min software #f windows shared)
+  (options (resolve-compartment (windows (transfers 'shared)) 'min)))
+(for-each (lambda (level)
+            (test-equal (format #f "windows with graphics #t is software at ~a"
+                                level)
+              'software
+              (compartment-graphics
+               (resolve-compartment (windows (exceptions '(display transfers)))
+                                    level))))
+          '(min med max))
+(test-equal "windows with accelerated graphics kept at min"
+  '(min accelerated #t windows shared)
+  (options (resolve-compartment (box (graphics 'accelerated) (vsock-cid 3)
+                                     (display 'windows))
+                                'min)))
+(test-equal "windows with accelerated graphics, video off"
+  '(min accelerated #f windows shared)
+  (options (resolve-compartment (box (graphics 'accelerated) (vsock-cid 3)
+                                     (display 'windows) (video? #f))
+                                'min)))
+(test-raises "windows with accelerated graphics at med"
+  "graphics 'accelerated is not allowed at level med"
+  (resolve-compartment (box (graphics 'accelerated) (vsock-cid 3)
+                            (display 'windows) (exceptions '(display)))
+                       'med))
+(test-raises "windows at med"
+  "display 'windows is not allowed at level med; set (level 'min) or \
+(exceptions '(display))"
+  (resolve-compartment (windows) 'med))
+(test-equal "windows at med, excepted"
+  '(med software #f windows shared)
+  (options (resolve-compartment (windows (exceptions '(display))) 'med)))
+(test-raises "windows at max"
+  "display 'windows is not allowed at level max; set (level 'min)"
+  (resolve-compartment (windows (exceptions '(transfers))) 'max))
+(test-raises "windows at max, display excepted, shares the clipboard"
+  "transfers 'shared is not allowed at level max"
+  (resolve-compartment (windows (exceptions '(display))) 'max))
+(test-equal "windows at max, excepted"
+  '(max software #f windows shared)
+  (options (resolve-compartment (windows (exceptions '(display transfers)))
+                                'max)))
+(for-each (lambda (level)
+            (for-each (lambda (transfers)
+                        (test-raises (format #f "windows with transfers ~a at ~a"
+                                             transfers level)
+                          (format #f "display 'windows shares the clipboard; \
+it needs (transfers 'shared), not '~a" transfers)
+                          (resolve-compartment
+                           (windows (transfers transfers)
+                                    (exceptions '(display transfers)))
+                           level)))
+                      '(explicit none)))
+          '(min med max))
+(test-raises "windows without a vsock-cid"
+  "display 'windows needs a vsock-cid"
+  (resolve-compartment (box (graphics #t) (display 'windows)) 'min))
+(test-raises "windows without graphics, with a vsock-cid"
+  "display 'windows needs graphics"
+  (resolve-compartment (box (vsock-cid 3) (display 'windows)) 'min))
+(test-equal "windows on an admin host"
+  'windows
+  (compartment-display (resolve-compartment (windows) 'min #:role 'admin)))
+(test-equal "display is 'desktop unless set"
+  '(desktop desktop desktop)
+  (map (lambda (level)
+         (compartment-display
+          (resolve-compartment (box (graphics #t) (vsock-cid 3)
+                                    (exceptions '(graphics)))
+                               level)))
+       '(min med max)))
+
+(test-raises "accelerated at the default level"
+  "is not allowed at level med"
+  (resolve-compartment (box (graphics 'accelerated))))
+
+;; Idempotence.
+(for-each (lambda (record)
+            (let ((resolved (resolve-compartment record 'min)))
+              (for-each (lambda (level)
+                          (test-assert "resolving again changes nothing"
+                            (equal? resolved
+                                    (resolve-compartment resolved level))))
+                        '(min med max))))
+          (list (box (graphics #t) (sound? #t))
+                (box (graphics 'accelerated) (video? #f))
+                (windows)
+                (box (graphics 'accelerated) (vsock-cid 3)
+                     (display 'windows))
+                (box)))
+(let ((resolved (resolve-compartment
+                 (box (graphics 'accelerated) (video? #t)
+                      (usb-devices '("32ac:001c"))
+                      (exceptions '(graphics video? usb-devices)))
+                 'max)))
+  (test-assert "resolving an excepted compartment again changes nothing"
+    (equal? resolved (resolve-compartment resolved 'min))))
+
+;; Configurations.
+(test-equal "configuration keeps order and passes its level"
+  '(("a" max software) ("b" min accelerated))
+  (map (lambda (record)
+         (list (compartment-name record)
+               (compartment-level record)
+               (compartment-graphics record)))
+       (resolve-configuration
+        (compartments-configuration
+         (level 'max)
+         (compartments
+          (list (compartment (name "a") (operating-system #f) (graphics #t))
+                (compartment (name "b") (operating-system #f) (level 'min)
+                             (graphics #t))))))))
+(define (named name)
+  (compartment (name name) (operating-system #f)))
+;; As the service composes them: the lists concatenated, then appended.
+(test-equal "extensions fold into the configuration"
+  '(max ("a" "b" "c"))
+  (let ((configuration
+         (extend-configuration
+          (compartments-configuration
+           (level 'max)
+           (compartments (list (named "a"))))
+          (append (list (named "b")) (list (named "c"))))))
+    (list (compartments-configuration-level configuration)
+          (map compartment-name
+               (compartments-configuration-compartments configuration)))))
+(test-raises "accelerated in the default configuration"
+  "is not allowed at level med"
+  (resolve-configuration
+   (compartments-configuration
+    (compartments (list (box (graphics 'accelerated)))))))
+(test-raises "admin role"
+  "host role 'admin is not implemented"
+  (resolve-configuration (compartments-configuration (role 'admin))))
+(test-raises "unknown role"
+  "unknown host role 'server"
+  (resolve-configuration (compartments-configuration (role 'server))))
+(test-raises "unknown configuration level"
+  "unknown level 'high"
+  (resolve-configuration (compartments-configuration (level 'high))))
+
+;; The transfers agent in the guest.
+(define* (with-agent transfers #:key (vsock-cid 3) (display 'desktop))
+  (resolve-compartment
+   (compartment
+     (name "box")
+     (graphics #t)
+     (vsock-cid vsock-cid)
+     (display display)
+     (transfers transfers)
+     (exceptions '(display))
+     (operating-system
+       (operating-system
+         (inherit %base-guest)
+         (services (append
+                    (list (service transfers-service-type
+                                   (transfers-configuration (user "app"))))
+                          (if (eq? display 'windows)
+                              (list (service window-session-service-type
+                                             (window-session-configuration
+                                               (user "app")
+                                               (command '("true")))))
+                              '())
+                          %base-services)))))
+   'med))
+
+(test-raises "transfers agent with transfers 'none"
+  "its operating system has a transfers-service-type service, which needs \
+transfers other than 'none"
+  (compartment-system (with-agent 'none)))
+(for-each (lambda (transfers)
+            (test-assert (format #f "transfers agent with transfers ~a"
+                                 transfers)
+              (operating-system? (compartment-system (with-agent transfers)))))
+          '(explicit shared))
+(test-raises "transfers agent without a vsock-cid"
+  "its operating system has a transfers-service-type service, which needs a \
+vsock-cid"
+  (compartment-system (with-agent 'explicit #:vsock-cid #f)))
+
+(define (agent-clipboard? record)
+  (any (lambda (service)
+         (and (eq? (service-kind service) transfers-service-type)
+              (transfers-configuration-clipboard? (service-value service))))
+       (operating-system-user-services (compartment-system record))))
+
+(test-assert "transfers agent shares the clipboard of a desktop"
+  (agent-clipboard? (with-agent 'explicit)))
+(test-assert "transfers agent leaves the clipboard of windows to waypipe"
+  (not (agent-clipboard? (with-agent 'shared #:display 'windows))))
+(test-assert "transfers without the agent"
+  (operating-system?
+   (compartment-system
+    (resolve-compartment
+     (compartment
+       (name "box")
+       (graphics #t)
+       (transfers 'explicit)
+       (operating-system %base-guest))
+     'med))))
+
+(define %passed (test-runner-pass-count %runner))
+(define %failed (test-runner-fail-count %runner))
+(test-end "levels")
+
+(unless (zero? %failed)
+  (error "level tests failed" %failed))
+
+(computed-file "levels-tests"
+               #~(call-with-output-file #$output
+                   (lambda (port)
+                     (format port "~a passed~%" #$%passed))))
