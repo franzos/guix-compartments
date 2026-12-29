@@ -18,7 +18,7 @@ Guests boot in about 4 seconds on my laptop (Framework 13, Ryzen 7640U), and rol
 ```scheme
 (cons* (channel
         (name 'compartments)
-        (url "https://git.gofranz.com/franz/guix-compartments.git")
+        (url "https://github.com/franzos/guix-compartments.git")
         ;; Enable signature verification
         (introduction
          (make-channel-introduction

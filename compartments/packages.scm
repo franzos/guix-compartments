@@ -163,7 +163,7 @@ play and record its sound.")
                            "gst-plugins-good" "pipewire")))))))))
      (native-inputs (list pkg-config))
      (inputs (list bash-minimal gst-plugins-good libmks/ungrafted pipewire))
-     (home-page "https://git.gofranz.com/franz/guix-compartments")
+     (home-page "https://github.com/franzos/guix-compartments")
      (synopsis "Show a compartment's screen and play its sound")
      (description
       "compartment-view opens a window on a compartment that runs under the

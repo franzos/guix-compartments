@@ -894,7 +894,7 @@ Icon=computer
       (inputs (append (list dbus guile-gcrypt tar)
                       (if (pair? screens) (list compartment-view) '())
                       (if (pair? windows) (list socat waypipe) '())))
-      (home-page "https://git.gofranz.com/franz/guix-compartments")
+      (home-page "https://github.com/franzos/guix-compartments")
       (synopsis "Start, stop and open the host's compartments")
       (description
        "The @command{compartment} command starts, stops and opens the
